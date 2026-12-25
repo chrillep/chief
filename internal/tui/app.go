@@ -3,7 +3,6 @@ package tui
 import (
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -277,6 +276,12 @@ func NewAppWithOptions(prdPath string, maxIter int, provider loop.Provider) (*Ap
 	if err != nil {
 		return nil, err
 	}
+	appReady := false
+	defer func() {
+		if !appReady {
+			watcher.Stop()
+		}
+	}()
 
 	// Determine base directory for PRD picker
 	// If path contains .chief/prds/, go up to the project root (4 levels up from prd.json)
@@ -287,10 +292,11 @@ func NewAppWithOptions(prdPath string, maxIter int, provider loop.Provider) (*Ap
 		baseDir, _ = os.Getwd()
 	}
 
-	// Load project config
+	// Load project config, merged with the global user config for behavior
+	// (worktree setup, on-complete automation, theme, agent selection).
 	cfg, err := config.Load(baseDir)
 	if err != nil {
-		cfg = config.Default()
+		return nil, fmt.Errorf("failed to load .chief/config.yaml: %w", err)
 	}
 
 	// Prune stale worktrees on startup (clean git's internal tracking)
@@ -316,6 +322,7 @@ func NewAppWithOptions(prdPath string, maxIter int, provider loop.Provider) (*Ap
 	// Create picker with manager reference (for creating new PRDs)
 	picker := NewPRDPicker(baseDir, prdName, manager)
 
+	appReady = true
 	return &App{
 		prd:              p,
 		prdPath:          prdPath,
@@ -605,8 +612,9 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if a.viewMode == ViewDashboard || a.viewMode == ViewLog || a.viewMode == ViewDiff {
 				a.picker.Refresh()
 				a.picker.SetSize(a.width, a.height)
-				a.picker.StartInputMode()
+				cmd := a.picker.StartInputMode()
 				a.viewMode = ViewPicker
+				return a, cmd
 			}
 			return a, nil
 
@@ -740,22 +748,22 @@ func (a App) startLoopForPRD(prdName string) (tea.Model, tea.Cmd) {
 	relWorktreePath := fmt.Sprintf(".chief/worktrees/%s/", prdName)
 
 	// Determine dialog context
-	isProtected := git.IsProtectedBranch(branch)
+	shouldPromptWorktree := a.config.ShouldPromptForWorktree(branch)
 	anotherRunningInSameDir := a.isAnotherPRDRunningInSameDir(prdName)
 
-	if !isProtected && !anotherRunningInSameDir {
+	if !shouldPromptWorktree && !anotherRunningInSameDir {
 		// No conflicts: skip the dialog entirely and start the loop directly
 		return a.doStartLoop(prdName, prdDir)
 	}
 
 	var dialogCtx DialogContext
-	if isProtected {
-		dialogCtx = DialogProtectedBranch
+	if shouldPromptWorktree {
+		dialogCtx = DialogWorktreePrompt
 	} else {
 		dialogCtx = DialogAnotherPRDRunning
 	}
 
-	// Show the dialog only for protected branch or another PRD running
+	// Show the dialog when worktree-prompt policy triggers or another PRD is running.
 	a.branchWarning.SetSize(a.width, a.height)
 	a.branchWarning.SetContext(branch, prdName, relWorktreePath)
 	a.branchWarning.SetDialogContext(dialogCtx)
@@ -1093,6 +1101,8 @@ func (a App) handleBranchWarningKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	// Handle edit mode input
 	if a.branchWarning.IsEditMode() {
 		switch msg.String() {
+		case "ctrl+c":
+			return a.tryQuit()
 		case "esc":
 			// Cancel edit mode
 			a.branchWarning.CancelEditMode()
@@ -1101,16 +1111,9 @@ func (a App) handleBranchWarningKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			// Confirm edit
 			a.branchWarning.CancelEditMode()
 			return a, nil
-		case "backspace":
-			a.branchWarning.DeleteInputChar()
-			return a, nil
-		default:
-			// Add character to branch name
-			if len(msg.String()) == 1 {
-				a.branchWarning.AddInputChar(rune(msg.String()[0]))
-			}
-			return a, nil
 		}
+		cmd := a.branchWarning.UpdateInput(msg)
+		return a, cmd
 	}
 
 	switch msg.String() {
@@ -1133,7 +1136,8 @@ func (a App) handleBranchWarningKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		// Start editing branch name if on an option that involves a branch
 		opt := a.branchWarning.GetSelectedOption()
 		if opt == BranchOptionCreateWorktree || opt == BranchOptionCreateBranch {
-			a.branchWarning.StartEditMode()
+			cmd := a.branchWarning.StartEditMode()
+			return a, cmd
 		}
 		return a, nil
 
@@ -1158,6 +1162,12 @@ func (a App) handleBranchWarningKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 			// Configure and show the spinner
 			a.worktreeSpinner.Configure(prdName, branchName, defaultBranch, relWorktreePath, a.config.Worktree.Setup)
+			// Only surface a bash.timeout warning when the setup step will
+			// actually run; otherwise the timeout doesn't apply to anything
+			// visible in this flow.
+			if a.config.Worktree.Setup != "" {
+				a.worktreeSpinner.SetWarning(a.config.BashTimeoutWarning())
+			}
 			a.worktreeSpinner.SetSize(a.width, a.height)
 			a.pendingStartPRD = prdName
 			a.pendingWorktreePath = worktreePath
@@ -1454,9 +1464,16 @@ func (a App) handleSettingsKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if a.settingsOverlay.IsEditing() {
 		switch msg.String() {
 		case "enter":
-			a.settingsOverlay.ConfirmEdit()
+			item := a.settingsOverlay.GetSelectedItem()
+			if err := a.settingsOverlay.ConfirmEdit(); err != nil {
+				// Validation rejected the value; stay in edit mode so the
+				// user can fix it. The overlay renders the error inline.
+				return a, nil
+			}
 			a.settingsOverlay.ApplyToConfig(a.config)
-			_ = config.Save(a.baseDir, a.config)
+			if item != nil {
+				a.saveSetting(item.Key)
+			}
 			return a, nil
 		case "esc":
 			a.settingsOverlay.CancelEdit()
@@ -1500,7 +1517,7 @@ func (a App) handleSettingsKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				}
 			}
 			a.settingsOverlay.ApplyToConfig(a.config)
-			_ = config.Save(a.baseDir, a.config)
+			a.saveSetting(key)
 			return a, nil
 		case SettingsItemString:
 			a.settingsOverlay.StartEditing()
@@ -1533,8 +1550,18 @@ func (a App) handleSettingsGHCheck(msg settingsGHCheckResultMsg) (tea.Model, tea
 
 	// Validation passed - save the config
 	a.settingsOverlay.ApplyToConfig(a.config)
-	_ = config.Save(a.baseDir, a.config)
+	a.saveSetting("onComplete.createPR")
 	return a, nil
+}
+
+// saveSetting writes only the given settings key to the project config file,
+// so values inherited from the user config are not copied into the project.
+func (a App) saveSetting(key string) {
+	// Recompile derived state (the prompt-branch regex) after ApplyToConfig.
+	_ = a.config.Validate()
+	if value, ok := a.settingsOverlay.ValueForKey(key); ok {
+		_ = config.SaveValue(a.baseDir, key, value)
+	}
 }
 
 // handleCompletionKeys handles keyboard input for the completion screen.
@@ -1637,14 +1664,11 @@ func (a *App) runWorktreeStep(step WorktreeSpinnerStep, baseDir, worktreePath, b
 
 	case SpinnerStepRunSetup:
 		setupCmd := a.config.Worktree.Setup
+		timeout := a.config.BashTimeout()
+		timeoutLabel := strings.TrimSpace(a.config.Bash.Timeout)
 		return func() tea.Msg {
-			cmd := exec.Command("sh", "-c", setupCmd)
-			cmd.Dir = worktreePath
-			if out, err := cmd.CombinedOutput(); err != nil {
-				return worktreeStepResultMsg{
-					step: SpinnerStepRunSetup,
-					err:  fmt.Errorf("%s\n%s", err.Error(), strings.TrimSpace(string(out))),
-				}
+			if err := runSetupCommand(setupCmd, worktreePath, timeout, timeoutLabel); err != nil {
+				return worktreeStepResultMsg{step: SpinnerStepRunSetup, err: err}
 			}
 			return worktreeStepResultMsg{step: SpinnerStepRunSetup}
 		}
@@ -1835,6 +1859,8 @@ func (a App) handlePickerKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	// Handle input mode (creating new PRD)
 	if a.picker.IsInputMode() {
 		switch msg.String() {
+		case "ctrl+c":
+			return a.tryQuit()
 		case "esc":
 			a.picker.CancelInputMode()
 			return a, nil
@@ -1851,16 +1877,9 @@ func (a App) handlePickerKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			a.picker.CancelInputMode()
 			return a, nil
-		case "backspace":
-			a.picker.DeleteInputChar()
-			return a, nil
-		default:
-			// Handle character input
-			if len(msg.String()) == 1 {
-				a.picker.AddInputChar(rune(msg.String()[0]))
-			}
-			return a, nil
 		}
+		cmd := a.picker.UpdateInput(msg)
+		return a, cmd
 	}
 
 	// Dismiss clean result on any key
@@ -1904,8 +1923,8 @@ func (a App) handlePickerKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return a, nil
 	case "n":
-		a.picker.StartInputMode()
-		return a, nil
+		cmd := a.picker.StartInputMode()
+		return a, cmd
 	case "e":
 		// Edit the selected PRD - launch interactive Claude session
 		entry := a.picker.GetSelectedEntry()
